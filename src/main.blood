@@ -1,14 +1,19 @@
 namespace blood_terminal
 
 priv const TITLE: str = "Blood Terminal"
-priv const FONT_SIZE: f32 = 13.0
 priv const EVENT_CAP: u64 = 64
+
+priv struct TerminalFont {
+    face: u8,
+    size: f32,
+    metrics: ui.terminal.CellMetrics,
+}
 
 priv struct ShellConfig {
     program: str,
     home: str,
     env: Vec<(str, str)>,
-    metrics: ui.terminal.CellMetrics,
+    font: TerminalFont,
 }
 
 priv linear struct Workspace {
@@ -40,16 +45,25 @@ priv fn login_shell() -> str needs { LoginShell, std.sys.Env } {
     if shell.starts_with("/") { shell } else { "/bin/zsh" }
 }
 
-priv fn cell_metrics(window: ui.Window) -> ui.terminal.CellMetrics needs { ui.WindowHost } {
-    let m = ui.terminal.CellMetrics.default_mono()
-    let advance = window.measure_text("MMMMMMMMMM", FONT_SIZE, ui.FACE_MONO, "") / 10.0
-    if advance > 0.0 { m.cell_w = advance }
-    if window.font_metrics(FONT_SIZE, ui.FACE_MONO) is .Some(font) && font.valid() {
-        m.cell_h = font.line_h() * 1.12
-        m.ascent = font.ascent
-        m.descent = font.descent
+priv fn terminal_font(mut window: ui.Window, config: FontConfig) -> TerminalFont needs { ui.WindowHost, std.sys.Stdio } {
+    let face = ui.FACE_MONO
+    if !config.name.is_empty() {
+        if window.font(ui.FACE_USER, config.name, ui.FACE_REGULAR) {
+            face = ui.FACE_USER
+        } else {
+            std.sys.Stdio.eprintln("Blood Terminal: could not load the configured font; using the system monospace font")
+        }
     }
-    m
+    let size = config.size
+    let metrics = ui.terminal.CellMetrics.default_mono()
+    let advance = window.measure_text("MMMMMMMMMM", size, face, "") / 10.0
+    if advance > 0.0 { metrics.cell_w = advance }
+    if window.font_metrics(size, face) is .Some(font) && font.valid() {
+        metrics.cell_h = font.line_h() * 1.12
+        metrics.ascent = font.ascent
+        metrics.descent = font.descent
+    }
+    TerminalFont { face, size, metrics }
 }
 
 priv fn apply_actions(
@@ -76,10 +90,15 @@ priv fn report_io(err: std.sys.IoError) needs { std.sys.Stdio } {
 priv fn open_tab(mut ws: Workspace, config: ShellConfig)
     needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError }
 {
-    let size = config.metrics.grid_for(ws.model.width, pane_height(ws.model))
+    let font = config.font
+    let size = font.metrics.grid_for(ws.model.width, pane_height(ws.model))
     let session = ui.terminal.LocalSession.spawn_with_env(config.program, ["-l", "-i"], config.home, size, config.env.view_of())?
     let pane = ui.terminal.PaneState.new(size.rows, size.cols, .Dark)
-    pane.set_metrics(config.metrics, FONT_SIZE)
+    pane.set_metrics(font.metrics, font.size)
+    pane.mono_face = font.face
+    pane.bold_face = font.face
+    pane.italic_face = font.face
+    pane.bold_italic_face = font.face
     pane.focused = false
     let id = ws.model.next_id
     ws.model.next_id += 1
@@ -360,17 +379,19 @@ priv fn run_tabs(mut window: ui.Window, mut ws: Workspace, config: ShellConfig, 
     close_sessions(move retired)
 }
 
-priv fn launch() needs { LoginShell, ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+priv fn launch() needs { LoginShell, ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     let shell = login_shell()
     let home = std.sys.Env.var("HOME") ?? ""
+    let font_config = load_font_config(std.sys.Env.var("XDG_CONFIG_HOME") ?? "", home)
     let width: f32 = 760.0
     let height: f32 = 480.0
     let window = ui.Window.open(width, height, TITLE, .Dark, .Standard { start_hidden: true, tabbed: true, min_w_pt: 240.0, min_h_pt: 140.0 })
     if !window.is_open() { fail std.sys.IoError { kind: .Other { code: 0 }, path: "opening the terminal window" } }
     defer window.close()
 
+    let font = terminal_font(mut window, font_config)
     let env: Vec<(str, str)> = [("SHELL", shell.clone()), ("TERM_PROGRAM", "BloodTerminal")]
-    let config = ShellConfig { program: move shell, home: move home, env: move env, metrics: cell_metrics(window) }
+    let config = ShellConfig { program: move shell, home: move home, env: move env, font }
     let scene = ui.Scene.open<TabCommand>(512, width, height)
     scene.prefer(.Instant)
     defer scene.close()
@@ -385,7 +406,7 @@ priv fn launch() needs { LoginShell, ui.WindowHost, pty.PtySys, std.os.Libc, std
 }
 
 pub fn main() -> u8 {
-    provide { LoginShell, ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { LoginShell, ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemStdio, std.tasks.Tasks = std.tasks.PoolTasks } {
         try {
             launch()?
             0

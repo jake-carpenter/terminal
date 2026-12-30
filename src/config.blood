@@ -1,0 +1,73 @@
+namespace blood_terminal
+
+priv const DEFAULT_FONT_SIZE: f32 = 13.0
+
+priv struct FontConfig {
+    name: str = "",
+    size: f32 = DEFAULT_FONT_SIZE,
+}
+
+priv fn config_path(xdg_config_home: str, home: str) -> Option<str> {
+    if xdg_config_home.starts_with("/") { return .Some("$xdg_config_home/blood-terminal/config.toml") }
+    if !home.is_empty() { return .Some("$home/.config/blood-terminal/config.toml") }
+    .None
+}
+
+priv fn parse_font_config(bytes: [u8]) -> FontConfig fails { toml.Error } {
+    let doc = toml.parse_bytes(bytes)?
+    let size = if doc.get_float("font_size") is .Some(n) {
+        n
+    } else if doc.get_int("font_size") is .Some(n) {
+        n.to_f64()
+    } else {
+        DEFAULT_FONT_SIZE.to_f64()
+    }
+    FontConfig {
+        name: doc.get_str("font") ?? "",
+        size: if size >= 6.0 && size <= 128.0 { size.to_f32() } else { DEFAULT_FONT_SIZE },
+    }
+}
+
+priv fn load_font_config(xdg_config_home: str, home: str) -> FontConfig needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some(path) = config_path(xdg_config_home, home) else { return FontConfig {} }
+    let bytes = std.sys.Fs.read(path) catch {
+        err => {
+            if !(err.kind is .NotFound) { report_io(err) }
+            return FontConfig {}
+        }
+    }
+    parse_font_config(bytes.view_of()) catch {
+        err => {
+            std.sys.Stdio.eprintln("Blood Terminal: $path:${err.line}:${err.col}: ${err.msg}")
+            FontConfig {}
+        }
+    }
+}
+
+test "terminal config uses an absolute XDG directory or the home default" {
+    assert config_path("/settings", "/home/me") == .Some("/settings/blood-terminal/config.toml")
+    assert config_path("relative", "/home/me") == .Some("/home/me/.config/blood-terminal/config.toml")
+    assert config_path("", "") is .None
+}
+
+test "terminal config accepts fractional and integer point sizes" {
+    let custom = parse_font_config("font = 'Courier New' # family\nfont_size = 18.5\n")?
+    assert custom.name == "Courier New"
+    assert custom.size == 18.5
+    let size_only = parse_font_config("font_size = 16\n")?
+    assert size_only.name.is_empty()
+    assert size_only.size == 16.0
+}
+
+test "terminal config defaults invalid fields independently" {
+    let bad_size = parse_font_config("font = 'Menlo'\nfont_size = nan\n")?
+    assert bad_size.name == "Menlo"
+    assert bad_size.size == DEFAULT_FONT_SIZE
+    let bad_font = parse_font_config("font = 12\nfont_size = 20\n")?
+    assert bad_font.name.is_empty()
+    assert bad_font.size == 20.0
+    let too_small = parse_font_config("font_size = -1\n")?
+    let too_large = parse_font_config("font_size = 1e100\n")?
+    assert too_small.size == DEFAULT_FONT_SIZE
+    assert too_large.size == DEFAULT_FONT_SIZE
+}
