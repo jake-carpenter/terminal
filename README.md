@@ -2,6 +2,8 @@
 
 A tabbed terminal emulator for macOS, written in Blood. Each tab opens an interactive login shell.
 
+![Blood Terminal screenshot](screenshot.png?raw=true "Screenshot")
+
 ## Build and run
 
 Use macOS 15 or later on Apple silicon with the Xcode Command Line Tools (`xcode-select --install`). Download and extract the macOS archive from the [Blood v0.0.28 release](https://github.com/anomalyco/blood/releases/tag/v0.0.28). Add the directory containing `blood` to your `PATH`, or extract the archive into `.toolchain/toolchains/v0.0.28/` so `blood` is directly in that directory. The Makefile prefers the local toolchain when present.
