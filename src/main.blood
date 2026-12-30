@@ -1,0 +1,399 @@
+namespace blood_terminal
+
+priv const TITLE: str = "Blood Terminal"
+priv const FONT_SIZE: f32 = 13.0
+priv const EVENT_CAP: u64 = 64
+
+priv struct ShellConfig {
+    program: str,
+    home: str,
+    env: Vec<(str, str)>,
+    metrics: ui.terminal.CellMetrics,
+}
+
+priv linear struct Workspace {
+    model: TabModel,
+    // Same order as model.tabs. Only open_tab and close_tab modify either list.
+    sessions: Vec<ui.terminal.LocalSession>,
+}
+
+@derive(Copy)
+priv struct Pointer {
+    x: f32 = 0.0,
+    y: f32 = 0.0,
+    pressed: bool = false,
+    in_chrome: bool = false,
+}
+
+priv extern service LoginShell {
+    fn read(mut out: [u8]) -> u64 = "blood_terminal_login_shell"
+}
+
+priv fn login_shell() -> str needs { LoginShell, std.sys.Env } {
+    let path: [u8; 1024] = [0; 1024]
+    let n = LoginShell.read(mut path)
+    if n > 0 {
+        let shell = std.text.from_utf8_slice(path[0..n]) ?? ""
+        if !shell.is_empty() { return shell }
+    }
+    let shell = std.sys.Env.var("SHELL") ?? ""
+    if shell.starts_with("/") { shell } else { "/bin/zsh" }
+}
+
+priv fn cell_metrics(window: ui.Window) -> ui.terminal.CellMetrics needs { ui.WindowHost } {
+    let m = ui.terminal.CellMetrics.default_mono()
+    let advance = window.measure_text("MMMMMMMMMM", FONT_SIZE, ui.FACE_MONO, "") / 10.0
+    if advance > 0.0 { m.cell_w = advance }
+    if window.font_metrics(FONT_SIZE, ui.FACE_MONO) is .Some(font) && font.valid() {
+        m.cell_h = font.line_h() * 1.12
+        m.ascent = font.ascent
+        m.descent = font.descent
+    }
+    m
+}
+
+priv fn apply_actions(
+    mut session: ui.terminal.LocalSession,
+    window: ui.Window,
+    mut actions: Vec<ui.terminal.PaneAction>,
+    user_input: bool,
+) needs { pty.PtySys, std.os.Libc, ui.WindowHost } fails { std.sys.IoError } {
+    for action in actions {
+        match action {
+            .SendBytes(bytes) => { let _ = session.send(bytes.view_of())? }
+            .ResizePty { size, pixels } => session.resize(size, pixels)?,
+            .CopyText(text) if user_input => { let _ = window.clipboard_write(text) }
+            _ => {}
+        }
+    }
+    actions.clear()
+}
+
+priv fn report_io(err: std.sys.IoError) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("Blood Terminal: ${std.text.show(err.kind)} (${err.path})")
+}
+
+priv fn open_tab(mut ws: Workspace, config: ShellConfig)
+    needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError }
+{
+    let size = config.metrics.grid_for(ws.model.width, pane_height(ws.model))
+    let session = ui.terminal.LocalSession.spawn_with_env(config.program, ["-l", "-i"], config.home, size, config.env.view_of())?
+    let pane = ui.terminal.PaneState.new(size.rows, size.cols, .Dark)
+    pane.set_metrics(config.metrics, FONT_SIZE)
+    pane.focused = false
+    let id = ws.model.next_id
+    ws.model.next_id += 1
+    ws.model.tabs.push(Tab { id, pane: move pane, tracker: ui.terminal.InputTracker.new() })
+    ws.sessions.push_linear(move session)
+    ws.model.dirty = true
+}
+
+priv fn send_input(
+    mut ws: Workspace, index: u64, input: ui.terminal.PaneInput, window: ui.Window,
+    now: u64, mut actions: Vec<ui.terminal.PaneAction>,
+) needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Stdio } {
+    ws.model.tabs[index].pane.handle_input(input, now, mut actions)
+    apply_actions(mut ws.sessions[index], window, mut actions, true) catch {
+        err => {
+            actions.clear()
+            report_io(err)
+        }
+    }
+}
+
+priv fn select_tab(
+    mut ws: Workspace, index: u64, window: ui.Window, now: u64, mut actions: Vec<ui.terminal.PaneAction>,
+) needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Stdio } {
+    let old = ws.model.active
+    if index == old { return }
+    ws.model.tabs[old].tracker = ui.terminal.InputTracker.new()
+    send_input(mut ws, old, .Focus(false), window, now, mut actions)
+    ws.model.active = index
+    if ws.model.focused { send_input(mut ws, index, .Focus(true), window, now, mut actions) }
+    ws.model.dirty = true
+}
+
+priv fn close_tab(
+    mut ws: Workspace, index: u64, window: ui.Window, now: u64, mut actions: Vec<ui.terminal.PaneAction>,
+) -> Option<ui.terminal.LocalSession> needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Stdio } {
+    let active = ws.model.active
+    let session = ws.sessions.try_remove(index)
+    let _ = ws.model.tabs.try_remove(index)
+    let count = ws.model.tabs.len()
+    if count > 0 {
+        if index < active {
+            ws.model.active = active - 1
+        } else if index == active {
+            ws.model.active = std.num.min(active, count - 1)
+            if ws.model.focused { send_input(mut ws, ws.model.active, .Focus(true), window, now, mut actions) }
+        }
+    }
+    ws.model.dirty = true
+    move session
+}
+
+priv fn perform_tab_command(
+    mut ws: Workspace, cmd: TabCommand, config: ShellConfig, window: ui.Window, now: u64,
+    mut actions: Vec<ui.terminal.PaneAction>,
+) -> Option<ui.terminal.LocalSession> needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Stdio } {
+    let count = ws.model.tabs.len()
+    match cmd {
+        .New => {
+            open_tab(mut ws, config) catch { err => report_io(err) }
+            if ws.model.tabs.len() > count { select_tab(mut ws, count, window, now, mut actions) }
+        }
+        .Cycle(back) => {
+            let active = ws.model.active
+            let next = if back { (active + count - 1) % count } else { (active + 1) % count }
+            select_tab(mut ws, next, window, now, mut actions)
+        }
+        .CloseActive => return close_tab(mut ws, ws.model.active, window, now, mut actions),
+        .Select(id) | .Close(id) => {
+            for i in 0..count {
+                if ws.model.tabs[i].id == id {
+                    if cmd is .Close(_) { return close_tab(mut ws, i, window, now, mut actions) }
+                    select_tab(mut ws, i, window, now, mut actions)
+                    break
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn pump_tab(
+    mut tab: Tab, mut session: ui.terminal.LocalSession, window: ui.Window,
+    now: u64, mut rx: std.bytes.Bytes, mut actions: Vec<ui.terminal.PaneAction>,
+) -> ui.terminal.PollRead needs { ui.WindowHost, pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
+    rx.clear()
+    let read = session.poll_read(mut rx)?
+    if read is .Eof { return read }
+    if read is .Ready(_) { tab.pane.feed_deferred(rx.view_of(), now, mut actions) }
+    tab.pane.tick(now, mut actions)
+    if session.has_pending_tx() { let _ = session.flush_tx()? }
+    apply_actions(mut session, window, mut actions, false)?
+    read
+}
+
+priv fn translate_input(mut tab: Tab, window: ui.Window, ev: ui.engine.HostEvent, pointer: Pointer) -> Option<ui.terminal.PaneInput> needs { ui.WindowHost } {
+    let context = ui.terminal.InputContext {
+        overlay_open: !(tab.pane.overlay is ui.terminal.Overlay.None),
+        has_selection: tab.pane.selection.is_some(),
+    }
+    let text = ui.field_ime_text(window.host_handle(), ev)
+    ui.terminal.translate_host_event(ev, tab.pane.metrics, tab.pane.term.size(), pointer.x, pointer.y, context, text, mut tab.tracker)
+}
+
+priv fn route_event(
+    mut ws: Workspace, window: ui.Window, mut scene: ui.Scene<TabCommand>, mut pointer: Pointer,
+    ev: ui.engine.HostEvent, mut actions: Vec<ui.terminal.PaneAction>,
+) needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Stdio } {
+    let now = ev.t_ns
+    if ev.kind == ui.engine.EV_RESIZE {
+        ws.model.width = ev.a.to_f32() / 16.0
+        ws.model.height = ev.b.to_f32() / 16.0
+        let size = ui.terminal.PaneInput.Resize { width_pt: ws.model.width, height_pt: pane_height(ws.model) }
+        for i in 0..ws.model.tabs.len() {
+            send_input(mut ws, i, size, window, now, mut actions)
+        }
+        let _ = window.route_event_with(ev, mut scene, mut ws.model, draw, on_message)
+        ws.model.dirty = true
+        return
+    }
+    if ev.kind == ui.engine.EV_KEY || ev.kind == ui.engine.EV_KEY_UP {
+        if tab_shortcut(ev) is .Some(cmd) {
+            if ev.kind == ui.engine.EV_KEY && (ev.mods & ui.engine.MOD_REPEAT) == 0 {
+                ws.model.command = .Some(cmd)
+            }
+            return
+        }
+    }
+    if ev.kind == ui.engine.EV_FOCUS || ev.kind == ui.engine.EV_BLUR {
+        ws.model.focused = ev.kind == ui.engine.EV_FOCUS
+        if !ws.model.focused { pointer.pressed = false }
+    }
+    let pane_ev = ev
+    let pointer_event = ev.kind == ui.engine.EV_MOVE || ev.kind == ui.engine.EV_DOWN || ev.kind == ui.engine.EV_UP
+    if pointer_event {
+        pointer.x = ev.a.to_f32() / 16.0
+        pane_ev.b -= CHROME_FIXED
+        pointer.y = pane_ev.b.to_f32() / 16.0
+        if ev.kind == ui.engine.EV_DOWN && !pointer.pressed {
+            pointer.pressed = true
+            pointer.in_chrome = pointer.y < 0.0
+        }
+        let chrome = if pointer.pressed { pointer.in_chrome } else { pointer.y < 0.0 }
+        if ev.kind == ui.engine.EV_UP { pointer.pressed = false }
+        if chrome || (ev.kind == ui.engine.EV_MOVE && !pointer.pressed) {
+            let _ = window.route_event_with(ev, mut scene, mut ws.model, draw, on_message)
+        }
+        if chrome { return }
+    }
+    if ev.kind == ui.engine.EV_SCROLL && pointer.y < 0.0 { return }
+    if ev.kind == ui.engine.EV_A11Y_ACTION {
+        let _ = window.route_event_with(ev, mut scene, mut ws.model, draw, on_message)
+        return
+    }
+    let index = ws.model.active
+    if translate_input(mut ws.model.tabs[index], window, pane_ev, pointer) is .Some(event) {
+        if event is .Paste(_) {
+            if window.clipboard_read() is .Some(clip) && !clip.is_empty() {
+                send_input(mut ws, index, .Paste(clip), window, now, mut actions)
+            }
+        } else {
+            send_input(mut ws, index, event, window, now, mut actions)
+        }
+    }
+}
+
+priv fn close_sessions(move sessions: Vec<ui.terminal.LocalSession>) needs { pty.PtySys, std.os.Libc } {
+    for session in move sessions { let _ = session.close() }
+}
+
+priv fn close_pending(move pending: std.sync.Shared<std.sync.Mutex<Vec<ui.terminal.LocalSession>>>) needs { pty.PtySys, std.os.Libc } {
+    let sessions = std.sync.Shared.with_mutex(pending, |mut queue| std.mem.replace(mut queue, Vec.new_linear<ui.terminal.LocalSession>()))
+    close_sessions(move sessions)
+    std.sync.Shared.release_mutex_with(move pending, close_sessions)
+}
+
+priv fn run_tabs(mut window: ui.Window, mut ws: Workspace, config: ShellConfig, mut scene: ui.Scene<TabCommand>)
+    needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
+{
+    let events = std.buf.filled<ui.engine.HostEvent>(EVENT_CAP, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
+    let rx = std.bytes.Bytes.with_capacity(65_536)
+    let actions = Vec.new<ui.terminal.PaneAction>()
+    let pointer = Pointer {}
+    let first_frame = true
+    let open = true
+    let retired = Vec.new_linear<ui.terminal.LocalSession>()
+    let pending = std.sync.Shared.new_mutex(Vec.new_linear<ui.terminal.LocalSession>())
+    scope {
+        let closing: Option<std.tasks.Task<(), std.tasks.NoError>> = .None
+        while open && window.is_open() && !ws.model.tabs.is_empty() {
+            let now = std.sys.Clock.now()
+            let i: u64 = 0
+            let busy = false
+            while i < ws.model.tabs.len() {
+                let read = pump_tab(mut ws.model.tabs[i], mut ws.sessions[i], window, now, mut rx, mut actions) catch {
+                    err => {
+                        actions.clear()
+                        report_io(err)
+                        .Eof
+                    }
+                }
+                if read is .Eof {
+                    match move close_tab(mut ws, i, window, now, mut actions) {
+                        .Some(session) => retired.push_linear(move session),
+                        .None => {}
+                    }
+                } else {
+                    busy = busy || (read is .Ready(_))
+                    i += 1
+                }
+            }
+            if ws.model.tabs.is_empty() { break }
+
+            let active = ws.model.active
+            let redraw = ws.model.dirty || ws.model.tabs[active].pane.dirty
+            if redraw || scene.wants_frame() || window.has_pending_submit() {
+                if redraw {
+                    ws.model.dirty = false
+                    ws.model.tabs[active].pane.dirty = false
+                    scene.invalidate()
+                }
+                let kind = scene.step_host_with(ws.model, mut window, draw)
+                let _ = window.present(mut scene, kind, scene.wants_frame())
+                if !window.has_pending_submit() { ws.model.tabs[active].pane.mark_presented() }
+                let _ = window.flush_a11y()
+                if first_frame {
+                    window.set_visible(true)
+                    first_frame = false
+                }
+            }
+
+            let count = {
+                let out = std.buf.slice_mut<ui.engine.HostEvent>(mut events, 0, EVENT_CAP)
+                window.poll(if busy { 0 } else { 12 }, mut out)
+            }
+            for i in 0..count {
+                let now = std.sys.Clock.now()
+                let ev = ui.engine.HostEvent { t_ns: now, ..events.get(i) }
+                if ev.kind == ui.engine.EV_QUIT {
+                    open = false
+                    break
+                }
+                route_event(mut ws, window, mut scene, mut pointer, ev, mut actions)
+                if std.mem.replace(mut ws.model.command, .None) is .Some(cmd) {
+                    match move perform_tab_command(mut ws, cmd, config, window, now, mut actions) {
+                        .Some(session) => retired.push_linear(move session),
+                        .None => {}
+                    }
+                    if ws.model.tabs.is_empty() { break }
+                }
+            }
+            match move closing {
+                .Some(task) => {
+                    if task.is_finished() {
+                        task.join_ok()
+                        closing = .None
+                    } else {
+                        closing = .Some(move task)
+                    }
+                }
+                .None => {
+                    if retired.is_empty_linear() {
+                        closing = .None
+                    } else {
+                        std.sync.Shared.with_mutex(pending, |mut queue| std.mem.swap(mut retired, mut queue))
+                        closing = .Some(fork { close_pending(pending.share()) })
+                    }
+                }
+            }
+        }
+        window.close()
+        match move closing {
+            .Some(task) => task.join_ok(),
+            .None => {}
+        }
+    }
+    std.sync.Shared.release_mutex_with(move pending, close_sessions)
+    close_sessions(move retired)
+}
+
+priv fn launch() needs { LoginShell, ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let shell = login_shell()
+    let home = std.sys.Env.var("HOME") ?? ""
+    let width: f32 = 760.0
+    let height: f32 = 480.0
+    let window = ui.Window.open(width, height, TITLE, .Dark, .Standard { start_hidden: true, tabbed: true, min_w_pt: 240.0, min_h_pt: 140.0 })
+    if !window.is_open() { fail std.sys.IoError { kind: .Other { code: 0 }, path: "opening the terminal window" } }
+    defer window.close()
+
+    let env: Vec<(str, str)> = [("SHELL", shell.clone()), ("TERM_PROGRAM", "BloodTerminal")]
+    let config = ShellConfig { program: move shell, home: move home, env: move env, metrics: cell_metrics(window) }
+    let scene = ui.Scene.open<TabCommand>(512, width, height)
+    scene.prefer(.Instant)
+    defer scene.close()
+
+    let ws = Workspace { model: TabModel { tabs: [], width, height }, sessions: Vec.new_linear<ui.terminal.LocalSession>() }
+    defer {
+        let Workspace { sessions, .. } = move ws
+        close_sessions(move sessions)
+    }
+    open_tab(mut ws, config)?
+    run_tabs(mut window, mut ws, config, mut scene)
+}
+
+pub fn main() -> u8 {
+    provide { LoginShell, ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.tasks.Tasks = std.tasks.PoolTasks } {
+        try {
+            launch()?
+            0
+        } catch {
+            err => {
+                report_io(err)
+                1
+            }
+        }
+    }
+}

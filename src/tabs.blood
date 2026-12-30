@@ -1,0 +1,117 @@
+namespace blood_terminal
+
+priv const TITLEBAR_HEIGHT: i32 = 28
+priv const TABBAR_HEIGHT: i32 = 36
+priv const CHROME_HEIGHT: i32 = TITLEBAR_HEIGHT + TABBAR_HEIGHT
+priv const CHROME_FIXED: i32 = CHROME_HEIGHT * 16
+priv const TAB_WIDTH: f32 = 116.0
+priv const TOOL_WIDTH: f32 = 26.0
+
+@derive(Copy, Eq)
+priv enum TabCommand {
+    New,
+    Select(u64),
+    Close(u64),
+    CloseActive,
+    Cycle(bool),
+}
+
+priv struct Tab {
+    id: u64,
+    pane: ui.terminal.PaneState,
+    tracker: ui.terminal.InputTracker,
+}
+
+priv struct TabModel {
+    tabs: Vec<Tab>,
+    active: u64 = 0,
+    next_id: u64 = 1,
+    width: f32,
+    height: f32,
+    focused: bool = false,
+    dirty: bool = true,
+    command: Option<TabCommand> = .None,
+}
+
+priv fn pane_height(model: TabModel) -> f32 {
+    std.num.max(0.0, model.height - CHROME_HEIGHT.to_f32())
+}
+
+priv fn tab_strip(model: TabModel, mut view: ui.View<TabCommand>) {
+    let strip = view.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x17191e, 1.0)), pad: ui.Insets.xy(6.0, 0.0) })
+    let active_bg = ui.Color.from_rgb(0x394761, 1.0)
+    let idle_bg = ui.Color.from_rgb(0x232730, 1.0)
+    let title_font = ui.Font.aligned(12.0, ui.FACE_MEDIUM, .Center)
+    let tool_font = ui.Font.aligned(14.0, ui.FACE_MEDIUM, .Center)
+    let active_fg = ui.Color.from_rgb(0xf5f7ff, 1.0)
+    let idle_fg = ui.Color.from_rgb(0xbfc5d3, 1.0)
+    let active_title = view.style(ui.Style { bg: .Some(active_bg), color: .Some(active_fg), font: title_font })
+    let active_close = view.style(ui.Style { bg: .Some(active_bg), color: .Some(active_fg), font: tool_font })
+    let idle_title = view.style(ui.Style { bg: .Some(idle_bg), color: .Some(idle_fg), font: title_font })
+    let idle_close = view.style(ui.Style { bg: .Some(idle_bg), color: .Some(idle_fg), font: tool_font })
+    let count = model.tabs.len()
+    let full = std.num.max(1.0, (model.width - 12.0 - TOOL_WIDTH) / (TAB_WIDTH + 4.0)).to_u64()
+    let overflow = count > full
+    let capacity = if overflow {
+        std.num.max(1.0, (model.width - 12.0 - 3.0 * TOOL_WIDTH - 8.0) / (TAB_WIDTH + 4.0)).to_u64()
+    } else { full }
+    let visible = std.num.min(count, capacity)
+    let start = if overflow { std.num.min(model.active, count - visible) } else { 0 }
+    let height: ui.Sizing = .Fixed { pt: 26.0 }
+    let tool_w: ui.Sizing = .Fixed { pt: TOOL_WIDTH }
+    view.row("tab-bar", ui.Box { w: .Fill, h: .Fixed { pt: TABBAR_HEIGHT.to_f32() }, gap: 4.0, align: .Center, style: strip }) { mut view =>
+        if overflow {
+            view.button_box("previous", "‹", tool_w, height, idle_close, .Cycle(true))
+            view.describe_label("Previous Tab")
+        }
+        for i in start..start + visible {
+            let id = model.tabs[i].id
+            let selected = i == model.active
+            let label = "Shell $id"
+            view.row("tab-$id", ui.Box { w: .Fixed { pt: TAB_WIDTH }, h: height }) { mut view =>
+                view.button_box("select", label, .Fill, .Fill, if selected { active_title } else { idle_title }, .Select(id))
+                view.describe_radio(selected)
+                view.button_box("close", "×", tool_w, .Fill, if selected { active_close } else { idle_close }, .Close(id))
+                view.describe_label("Close $label")
+            }
+        }
+        if overflow {
+            view.button_box("next", "›", tool_w, height, idle_close, .Cycle(false))
+            view.describe_label("Next Tab")
+        }
+        view.button_box("add", "+", tool_w, height, idle_close, .New)
+        view.describe_label("New Tab")
+    }
+}
+
+priv fn draw(model: TabModel, mut view: ui.View<TabCommand>) {
+    let pane = model.tabs[model.active].pane
+    let bg = pane.snap_palette.get(.Background)
+    let fg = pane.snap_palette.get(.Foreground)
+    let bar = view.style(ui.Style { bg: .Some(ui.Color.srgb(bg.r, bg.g, bg.b, 1.0)) })
+    view.col("window", ui.Box.fill()) { mut view =>
+        view.row("titlebar", ui.Box { w: .Fill, h: .Fixed { pt: TITLEBAR_HEIGHT.to_f32() }, style: bar, align: .Center, justify: .Center }) { mut view =>
+            let label = view.style(ui.Style { color: .Some(ui.Color.srgb(fg.r, fg.g, fg.b, 0.65)) })
+            view.text("title", TITLE, label)
+        }
+        tab_strip(model, mut view)
+        ui.terminal.view_pane(pane, mut view)
+    }
+}
+
+priv fn on_message(mut model: TabModel, move msg: TabCommand, move cmds: ui.Cmds<TabCommand>) -> ui.Cmds<TabCommand> {
+    model.command = .Some(msg)
+    move cmds
+}
+
+priv fn tab_shortcut(ev: ui.engine.HostEvent) -> Option<TabCommand> {
+    let mods = ui.engine.mac_mods(ev.mods)
+    if mods.cmd && !mods.opt && !mods.ctrl && !mods.shift {
+        if ev.a == 116 || ev.a == 84 { return .Some(.New) }
+        if ev.a == 119 || ev.a == 87 { return .Some(.CloseActive) }
+    }
+    if mods.ctrl && !mods.cmd && !mods.opt && ev.a == ui.engine.HOST_KEY_TAB {
+        return .Some(.Cycle(mods.shift))
+    }
+    .None
+}
